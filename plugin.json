@@ -1,0 +1,17 @@
+{
+  "id": "gpt-plan",
+  "name": "GPT 套餐接入",
+  "version": "0.0.1",
+  "apiVersion": 2,
+  "main": "index.ts",
+  "client": "ui/client.js",
+  "permissions": [
+    "tools",
+    "hooks",
+    "commands",
+    "storage",
+    "rpc",
+    "ui",
+    "prompt"
+  ]
+}

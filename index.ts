@@ -1169,7 +1169,7 @@ export default (api: any) => {
   // ---------------------------------------------------------------- native bridge (OpenAI Responses proxy)
 
   const NATIVE_PORT = Number((typeof process !== "undefined" && process.env && process.env.GPT_PLAN_PORT) || 0) || 18765;
-  const NATIVE_VERSION = 11;
+  const NATIVE_VERSION = 12;
   const NATIVE_PREFIX = "magpie/gpt-plan/";
   const NATIVE_BASE = "http://127.0.0.1:" + NATIVE_PORT + "/v1";
   const NATIVE_GLOBAL_KEY = "__meowcode_gpt_plan_proxy__";
@@ -1274,18 +1274,41 @@ export default (api: any) => {
     if (!e || e === "off" || e === "none" || e === "disabled") return "";
     return clampNativeEffort(e, model);
   }
-  /** 稳定会话亲和：按「模型 + 对话前缀」派生 UUID 形状的会话 ID，同一会话的多轮共享 prompt cache。 */
+  /**
+   * 稳定会话亲和：按「模型 + 第一条用户消息」派生 UUID 形状的会话 ID。
+   * 绝不能包含 system/developer 提示（宿主每轮都会往里面注入 plan、记忆等动态内容），
+   * 否则会话 ID 每轮都变，ChatGPT 后端的 prompt cache 永远命中不了，长上下文每轮重算 40 万 token。
+   */
   function stableSessionId(body: any, model: string) {
     try {
       const crypto: any = typeof process !== "undefined" && process.getBuiltinModule ? process.getBuiltinModule("node:crypto") : null;
       if (!crypto || typeof crypto.createHash !== "function") return randomId();
-      let seed = String(model || "");
-      const msgs = Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : [];
-      for (let i = 0; i < Math.min(2, msgs.length); i++) {
-        const m = msgs[i] || {};
-        const c = m.content !== undefined ? m.content : m.text !== undefined ? m.text : "";
-        seed += "|" + String(m.role || "") + ":" + (typeof c === "string" ? c : JSON.stringify(c)).slice(0, 4000);
+      const anchorOfMessages = (msgs: any[]) => {
+        for (const m of msgs) {
+          if (!m || typeof m !== "object") continue;
+          const role = String(m.role || "");
+          if (role !== "user") continue;
+          return chatContentText(m.content).replace(/\s+/g, " ").trim().slice(0, 600);
+        }
+        return "";
+      };
+      const anchorOfInput = (items: any[]) => {
+        for (const it of items) {
+          if (!it || typeof it !== "object") continue;
+          if (String(it.role || "") === "user" && Array.isArray(it.content)) {
+            const t = it.content.map((c: any) => (c && typeof c.text === "string" ? c.text : "")).join(" ").replace(/\s+/g, " ").trim();
+            if (t) return t.slice(0, 600);
+          }
+        }
+        return "";
+      };
+      let anchor = "";
+      if (Array.isArray(body && body.messages) && body.messages.length) {
+        anchor = anchorOfMessages(body.messages);
+      } else if (Array.isArray(body && body.input) && body.input.length) {
+        anchor = anchorOfMessages(body.input) || anchorOfInput(body.input);
       }
+      const seed = String(model || "") + "|" + anchor;
       const h = crypto.createHash("sha1").update(seed).digest("hex");
       return h.slice(0, 8) + "-" + h.slice(8, 12) + "-4" + h.slice(13, 16) + "-a" + h.slice(17, 20) + "-" + h.slice(20, 32);
     } catch {
@@ -1379,6 +1402,7 @@ export default (api: any) => {
     if (effort) payload.reasoning = { effort, summary: "auto" };
     const maxOut = Number(body.max_output_tokens || body.max_tokens || 0);
     if (Number.isFinite(maxOut) && maxOut > 0) payload.max_output_tokens = Math.trunc(maxOut);
+    try { ((req as any).__gpEntry || {}).sid = sessionId.slice(0, 8); } catch {}
 
     // 流式请求：立即回响应头（SSE 注释心跳每 7 秒一次），避免宿主约 20 秒的「无响应」超时
     let closed = false;
@@ -1600,6 +1624,7 @@ export default (api: any) => {
     if (effort) payload.reasoning = { effort, summary: "auto" };
     const maxOut = Number(body.max_completion_tokens || body.max_tokens || 0);
     if (Number.isFinite(maxOut) && maxOut > 0) payload.max_output_tokens = Math.trunc(maxOut);
+    try { ((req as any).__gpEntry || {}).sid = sessionId.slice(0, 8); } catch {}
     const stream = body.stream === true;
     const id = "chatcmpl-" + sessionId.replace(/-/g, "").slice(0, 24);
     const created = Math.floor(Date.now() / 1000);
@@ -1744,11 +1769,18 @@ export default (api: any) => {
       } else if (type === "response.completed" || type === "response.incomplete") {
         const r = evt.response || {};
         if (r.usage) {
+          const inTok = Number(r.usage.input_tokens || 0);
+          const outTok = Number(r.usage.output_tokens || 0);
+          const details = r.usage.input_tokens_details || r.usage.prompt_tokens_details || {};
+          const cachedTok = Number(details.cached_tokens !== undefined ? details.cached_tokens : r.usage.cached_tokens);
           usage = {
-            prompt_tokens: Number(r.usage.input_tokens || 0),
-            completion_tokens: Number(r.usage.output_tokens || 0),
-            total_tokens: Number(r.usage.total_tokens || (Number(r.usage.input_tokens || 0) + Number(r.usage.output_tokens || 0))),
+            prompt_tokens: inTok,
+            completion_tokens: outTok,
+            total_tokens: Number(r.usage.total_tokens || (inTok + outTok)),
           };
+          if (isFinite(cachedTok) && cachedTok > 0) {
+            usage.prompt_tokens_details = { cached_tokens: cachedTok };
+          }
         }
         if (!text && !calls.length) {
           const full = extractOutput(r);

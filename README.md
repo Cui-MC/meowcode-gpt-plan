@@ -15,10 +15,11 @@ MeowCode 插件：用 **ChatGPT 套餐**（OAuth 登录，不需要 API Key）�
 
 ### 1. GPT 以原生模型提供商的方式使用
 
-- 插件在本机 `127.0.0.1:18765` 启动一个兼容 OpenAI 协议的本地转发服务（`/v1/chat/completions` 与 `/v1/responses`），把请求转发到 ChatGPT 套餐后端。
+- 插件在本机 `127.0.0.1:18765` 启动一个 **Rust 编写的**兼容 OpenAI 协议的本地转发代理（`proxy-rust/gpt-plan-proxy.exe`，提供 `/v1/chat/completions` 与 `/v1/responses`），把请求转发到 ChatGPT 套餐后端。
 - 「GPT 套餐」页点击 **「显示到原生「模型」下拉」** 后，会把套餐内 13 个左右 GPT 模型写入 MeowCode 的提供商覆盖层（`agent/magpie.json`），完全退出并重新打开 MeowCode 后，原生模型下拉会出现 **GPT** 分组。
 - 支持：流式输出（SSE）、系统提示、函数工具调用（含结果回传）、图片输入、思考等级（低 / 中 / 高 / xhigh / max 等，按各模型实测支持的档位自动映射）。
-- 长上下文（1MB+）保护：流式请求先立即回响应头并每 7 秒发心跳，避免宿主约 20 秒无响应超时；上游请求使用 `node:https`（不受 fetch 10 秒连接超时限制），带重试。
+- 长上下文（1MB+）保护：流式请求先立即回响应头并每 7 秒发心跳（SSE 注释 / 空 delta），避免宿主约 20 秒无响应超时；上游请求走 `reqwest`（连接超时 30 秒、读超时 300 秒），服务端 5xx 与网络错误各重试最多 3 次。
+- 协议细节参考 [CC Switch](https://github.com/farion1231/cc-switch)（Codex 适配实现）：会话亲和头 `session-id` / `thread-id` / `session_id` / `x-client-request-id` / `x-codex-window-id`；会话 ID 提取优先级 `session_id → x-session-id → session-id → thread-id → metadata.session_id`，否则按「模型 + 首条用户消息」派生稳定值（不含每轮都会变的 system 提示），保证 ChatGPT 后端前缀缓存命中。
 
 ### 2. 「GPT 套餐」页面（左侧 🤖 GPT 套餐）
 
@@ -51,13 +52,17 @@ MeowCode 插件：用 **ChatGPT 套餐**（OAuth 登录，不需要 API Key）�
 
 ```
 gpt-plan/
-├── plugin.json      # 插件清单（MeowCode 自动生成）
-├── index.ts         # 后端：OAuth、模型、本地代理、用量、工具、命令
-├── ui/client.js     # 前端：「GPT 套餐」页 + 侧边栏剩余用量组件
+├── plugin.json            # 插件清单（MeowCode 自动生成）
+├── index.ts               # 后端：OAuth、模型、拉起 Rust 代理、用量、工具、命令
+├── ui/client.js           # 前端：「GPT 套餐」页 + 侧边栏剩余用量组件
+├── proxy-rust/            # Rust 本地转发代理
+│   ├── Cargo.toml
+│   ├── src/main.rs        # 代理实现（抄 CC Switch 的 Codex 协议细节）
+│   └── gpt-plan-proxy.exe # 构建产物（目标 x86_64-pc-windows-gnu）
 └── README.md
 ```
 
-3. 修改 `index.ts` 后插件会自动热重载；修改 `ui/client.js` 后界面会立即生效。
+3. 修改 `index.ts` 后插件会自动热重载；修改 `ui/client.js` 后界面会立即生效；修改 `proxy-rust/src/main.rs` 后需重新构建代理（见下文「构建 Rust 代理」）。
 
 ---
 
@@ -107,8 +112,8 @@ gpt-plan/
 MeowCode（原生模型下拉 / 会话）
         │  POST /v1/chat/completions 或 /v1/responses
         ▼
-本地转发服务 127.0.0.1:18765（插件内 node:http）
-        │  POST https://chatgpt.com/backend-api/codex/responses（node:https，SSE）
+Rust 本地转发代理 127.0.0.1:18765（proxy-rust/gpt-plan-proxy.exe，由插件拉起）
+        │  POST https://chatgpt.com/backend-api/codex/responses（reqwest，SSE）
         ▼
 ChatGPT 套餐后端（OAuth Bearer + chatgpt-account-id）
 ```
@@ -146,6 +151,17 @@ ChatGPT 套餐后端（OAuth Bearer + chatgpt-account-id）
 ## 开发与排查
 
 - 代理版本与最近请求日志：访问 `http://127.0.0.1:18765/__gptplan/version`。
+- **构建 Rust 代理**（本机 `C:/Users/Cui/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin/gcc.exe`）：
+
+  ```bash
+  cd proxy-rust
+  export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=".../mingw64/bin/gcc.exe"
+  export PATH=".../mingw64/bin:$PATH"
+  cargo build --release
+  cp target/release/gpt-plan-proxy.exe ./gpt-plan-proxy.exe
+  ```
+
+  代理版本号在 `proxy-rust/src/main.rs` 的 `NATIVE_VERSION` 与 `index.ts` 的 `NATIVE_PROXY_VERSION` 两处，需保持一致；不一致时插件会自动重启代理。
 - 日志条目包含：时间、方法、路径、模型、是否流式、上游状态码、返回状态码、耗时、错误摘要。
 - 常见问题：
   - **不响应**：先看代理日志是否收到请求、上游状态码与耗时；长上下文首字节慢属正常，心跳会保活。

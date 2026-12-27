@@ -303,10 +303,14 @@ export default (api: any) => {
       "content-type": "application/json",
     };
     if (auth.account_id) h["chatgpt-account-id"] = String(auth.account_id);
-    // 对齐参考实现（dsh-codex-gpt）：稳定会话亲和，不用每请求随机 UUID
+    // 会话亲和头：参考 CC Switch 的 build_codex_oauth_session_headers（session_id / x-client-request-id /
+    // x-codex-window-id）与 dsh-codex-gpt（session-id / thread-id），同一会话内稳定，提示缓存才能命中
     if (sessionId) {
       h["session-id"] = sessionId;
       h["thread-id"] = sessionId;
+      h["session_id"] = sessionId;
+      h["x-client-request-id"] = sessionId;
+      h["x-codex-window-id"] = sessionId + ":0";
     }
     return h;
   }
@@ -1169,7 +1173,6 @@ export default (api: any) => {
   // ---------------------------------------------------------------- native bridge (OpenAI Responses proxy)
 
   const NATIVE_PORT = Number((typeof process !== "undefined" && process.env && process.env.GPT_PLAN_PORT) || 0) || 18765;
-  const NATIVE_VERSION = 12;
   const NATIVE_PREFIX = "magpie/gpt-plan/";
   const NATIVE_BASE = "http://127.0.0.1:" + NATIVE_PORT + "/v1";
   const NATIVE_GLOBAL_KEY = "__meowcode_gpt_plan_proxy__";
@@ -1204,786 +1207,142 @@ export default (api: any) => {
     return !!(p && typeof p.id === "string" && p.id.indexOf(NATIVE_PREFIX) === 0);
   }
 
-  function sendJson(res: any, status: number, obj: any) {
-    try {
-      res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-      res.end(JSON.stringify(obj));
-    } catch {}
-  }
+  // ------- Rust 代理（proxy-rust/gpt-plan-proxy.exe）：启动、探测与关闭
+  // 协议实现（会话头、session-id 提取、SSE 转换）参考 CC Switch，见 proxy-rust/src/main.rs
 
-  function readRequestBody(req: any): Promise<string> {
-    return new Promise((resolve) => {
-      const chunks: any[] = [];
-      req.on("data", (c: any) => chunks.push(typeof c === "string" ? Buffer.from(c) : c));
-      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-      req.on("error", () => resolve(""));
-    });
-  }
+  const NATIVE_PROXY_VERSION = 14; // 与 proxy-rust/src/main.rs 的 NATIVE_VERSION 保持一致
+  const NATIVE_RUST_PID_KEY = "__meowcode_gpt_plan_rust_proxy__";
 
-  function sanitizeNativeTools(tools: any) {
-    const out: any[] = [];
-    if (!Array.isArray(tools)) return out;
-    for (const t of tools) {
-      if (!t || typeof t !== "object") continue;
-      const type = String(t.type || "");
-      const fn = t.function && typeof t.function === "object" ? t.function : null;
-      if (type === "function" && (t.name || (fn && fn.name))) {
-        const name = String(t.name || (fn && fn.name) || "");
-        if (!name) continue;
-        const params = t.parameters || (fn && fn.parameters) || null;
-        out.push({
-          type: "function",
-          name,
-          description: String(t.description || (fn && fn.description) || ""),
-          strict: false,
-          parameters: params && typeof params === "object" ? params : { type: "object", properties: {} },
-        });
-      } else if (type === "custom" && t.name) {
-        out.push({
-          type: "custom",
-          name: String(t.name),
-          description: String(t.description || ""),
-          format: t.format && typeof t.format === "object" ? t.format : { type: "text" },
-        });
-      }
+  async function findProxyExe(): Promise<string> {
+    const fs: any = await loadNode("node:fs");
+    const path: any = await loadNode("node:path");
+    const os: any = await loadNode("node:os");
+    const env: any = typeof process !== "undefined" ? process.env : {};
+    let home = env.USERPROFILE || env.HOME || "";
+    if (!home) { try { home = os.homedir(); } catch {} }
+    const cands: string[] = [];
+    if (home) cands.push(path.join(home, ".meowcode", "plugins", "gpt-plan", "proxy-rust", "gpt-plan-proxy.exe"));
+    if (api.workspace) cands.push(path.join(String(api.workspace), ".meowcode", "plugins", "gpt-plan", "proxy-rust", "gpt-plan-proxy.exe"));
+    for (const c of cands) {
+      try { if (fs.existsSync(c)) return c; } catch {}
     }
-    return out;
-  }
-
-  // ChatGPT 套餐后端实测接受的推理强度：不同模型略有差异（none 只有部分模型接受）
-  const EFFORT_NONE_OK = ["gpt-reserve", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"];
-  function supportedEffortsFor(model: string) {
-    const id = String(model || "");
-    const list = ["low", "medium", "high", "xhigh", "max"];
-    if (EFFORT_NONE_OK.indexOf(id) >= 0) list.unshift("none");
-    return list;
-  }
-  function clampNativeEffort(effort: string, model: string) {
-    const list = supportedEffortsFor(model);
-    const e = String(effort || "").toLowerCase();
-    if (list.indexOf(e) >= 0) return e;
-    // 兼容参考实现（dsh-codex-gpt）：MAX → xhigh、Off → 不发送 reasoning；其余未知值落到后端支持的值
-    const map: any = { minimal: "low", none: "low", off: "high", disabled: "high", xhigh: "high", max: "xhigh", ultra: "xhigh", persistent: "xhigh" };
-    const alt = map[e] || "";
-    if (alt && list.indexOf(alt) >= 0) return alt;
-    return "medium";
-  }
-  /** 返回要发送的 reasoning effort；空 / off / none 表示不发送 reasoning（让后端用默认值）。 */
-  function resolveNativeEffort(raw: string, model: string): string {
-    const e = String(raw || "").toLowerCase().trim();
-    if (!e || e === "off" || e === "none" || e === "disabled") return "";
-    return clampNativeEffort(e, model);
-  }
-  /**
-   * 稳定会话亲和：按「模型 + 第一条用户消息」派生 UUID 形状的会话 ID。
-   * 绝不能包含 system/developer 提示（宿主每轮都会往里面注入 plan、记忆等动态内容），
-   * 否则会话 ID 每轮都变，ChatGPT 后端的 prompt cache 永远命中不了，长上下文每轮重算 40 万 token。
-   */
-  function stableSessionId(body: any, model: string) {
-    try {
-      const crypto: any = typeof process !== "undefined" && process.getBuiltinModule ? process.getBuiltinModule("node:crypto") : null;
-      if (!crypto || typeof crypto.createHash !== "function") return randomId();
-      const anchorOfMessages = (msgs: any[]) => {
-        for (const m of msgs) {
-          if (!m || typeof m !== "object") continue;
-          const role = String(m.role || "");
-          if (role !== "user") continue;
-          return chatContentText(m.content).replace(/\s+/g, " ").trim().slice(0, 600);
-        }
-        return "";
-      };
-      const anchorOfInput = (items: any[]) => {
-        for (const it of items) {
-          if (!it || typeof it !== "object") continue;
-          if (String(it.role || "") === "user" && Array.isArray(it.content)) {
-            const t = it.content.map((c: any) => (c && typeof c.text === "string" ? c.text : "")).join(" ").replace(/\s+/g, " ").trim();
-            if (t) return t.slice(0, 600);
-          }
-        }
-        return "";
-      };
-      let anchor = "";
-      if (Array.isArray(body && body.messages) && body.messages.length) {
-        anchor = anchorOfMessages(body.messages);
-      } else if (Array.isArray(body && body.input) && body.input.length) {
-        anchor = anchorOfMessages(body.input) || anchorOfInput(body.input);
-      }
-      const seed = String(model || "") + "|" + anchor;
-      const h = crypto.createHash("sha1").update(seed).digest("hex");
-      return h.slice(0, 8) + "-" + h.slice(8, 12) + "-4" + h.slice(13, 16) + "-a" + h.slice(17, 20) + "-" + h.slice(20, 32);
-    } catch {
-      return randomId();
-    }
-  }
-
-  function describeNetErr(e: any) {
-    const parts: string[] = [];
-    let cur: any = e;
-    for (let i = 0; i < 4 && cur; i++) {
-      parts.push(String(cur.code || cur.name || "") + ":" + String(cur.message || ""));
-      cur = cur.cause;
-    }
-    return parts.join(" <- ").slice(0, 400);
-  }
-
-  // 上游请求改用 node:https：fetch(undici) 的 10 秒连接超时在走本机 TUN 代理的网络里经常触发
-  async function openUpstream(auth: any, payload: any, sessionId: string): Promise<{ status: number; stream: any }> {
-    const u = new URL(CODEX_BASE + "/responses");
-    const mod: any = await loadNode(u.protocol === "https:" ? "node:https" : "node:http");
-    const bodyStr = JSON.stringify({ ...payload, prompt_cache_key: payload.prompt_cache_key || sessionId });
-    const headers: any = { ...authHeaders(auth, sessionId, true), "content-length": Buffer.byteLength(bodyStr) };
-    let lastErr: any = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const up: any = await new Promise((resolve, reject) => {
-          const r = mod.request(u, { method: "POST", headers }, (resp: any) => {
-            resolve({ status: resp.statusCode || 0, stream: resp });
-          });
-          r.on("error", (e: any) => reject(e));
-          r.setTimeout(300000, () => { try { r.destroy(new Error("upstream timeout")); } catch {} });
-          r.end(bodyStr);
-        });
-        if (up.status >= 500 && up.status !== 501 && attempt < 2) {
-          try { up.stream.resume(); } catch {}
-          lastErr = new Error("upstream HTTP " + up.status);
-          await new Promise((rr) => setTimeout(rr, 600));
-          continue;
-        }
-        return up;
-      } catch (e) {
-        lastErr = e;
-        await new Promise((rr) => setTimeout(rr, 600));
-      }
-    }
-    throw new Error("上游连接失败：" + describeNetErr(lastErr));
-  }
-
-  function readUpBody(stream: any): Promise<string> {
-    return new Promise((resolve) => {
-      const chunks: any[] = [];
-      const dec = typeof TextDecoder === "function" ? new TextDecoder() : null;
-      const parts: string[] = [];
-      try {
-        stream.on("data", (c: any) => {
-          if (dec) parts.push(dec.decode(c, { stream: true }));
-          else chunks.push(typeof c === "string" ? Buffer.from(c) : c);
-        });
-        const done = () => resolve(dec ? parts.join("") + dec.decode() : Buffer.concat(chunks).toString("utf8"));
-        stream.on("end", done);
-        stream.on("error", done);
-        stream.on("close", done);
-      } catch { resolve(dec ? parts.join("") : ""); }
-    });
-  }
-
-  async function proxyResponses(req: any, res: any) {
-    const raw = await readRequestBody(req);
-    let body: any = {};
-    try { body = raw ? JSON.parse(raw) : {}; } catch { sendJson(res, 400, { error: { message: "invalid JSON body", type: "invalid_request_error" } }); return; }
-    try { Object.assign((req as any).__gpEntry || {}, summarizeReq("POST", "/responses", body)); } catch {}
-    const settings = await getSettings();
-    const model = String(body.model || settings.model || DEFAULT_SETTINGS.model);
-    let info: any = null;
-    let list: any[] = [];
-    try { list = await getModelsCached(); info = list.find((m: any) => m.id === model) || null; } catch {}
-    const rawEffort = String(body.reasoning && body.reasoning.effort ? body.reasoning.effort : (body.reasoning_effort || body.reasoningEffort || "") || settings.effort || "").toLowerCase();
-    const effort = resolveNativeEffort(rawEffort, model);
-    const instructions = String(body.instructions || settings.system || "").trim() || "You are a helpful assistant.";
-    const tools = sanitizeNativeTools(body.tools);
-    const stream = body.stream === true;
-    // ChatGPT 套餐后端只接受数组形式的 input（字符串会被拒为 Input must be a list）
-    let input: any = [];
-    if (Array.isArray(body.input)) input = body.input;
-    else if (typeof body.input === "string" && body.input) input = [{ type: "message", role: "user", content: [{ type: "input_text", text: body.input }] }];
-    const sessionId = stableSessionId({ input }, model);
-    // 请求体对齐参考实现（dsh-codex-gpt）：不发送 tool_choice / parallel_tool_calls，空 tools 不发
-    const payload: any = { model, instructions, input, store: false, stream: true, include: ["reasoning.encrypted_content"], prompt_cache_key: sessionId };
-    if (tools.length) payload.tools = tools;
-    if (effort) payload.reasoning = { effort, summary: "auto" };
-    const maxOut = Number(body.max_output_tokens || body.max_tokens || 0);
-    if (Number.isFinite(maxOut) && maxOut > 0) payload.max_output_tokens = Math.trunc(maxOut);
-    try { ((req as any).__gpEntry || {}).sid = sessionId.slice(0, 8); } catch {}
-
-    // 流式请求：立即回响应头（SSE 注释心跳每 7 秒一次），避免宿主约 20 秒的「无响应」超时
-    let closed = false;
-    let heartbeat: any = null;
-    let headersSent = false;
-    const ensureHeaders = () => {
-      if (headersSent) return;
-      headersSent = true;
-      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", "connection": "keep-alive" });
-    };
-    const stopHeartbeat = () => {
-      if (heartbeat) { try { clearInterval(heartbeat); } catch {} heartbeat = null; }
-    };
-    if (stream) {
-      ensureHeaders();
-      heartbeat = setInterval(() => {
-        if (closed) return;
-        try { res.write(": keep-alive\n\n"); } catch {}
-      }, 7000);
-      try { if (typeof heartbeat.unref === "function") heartbeat.unref(); } catch {}
-      try { res.on("close", () => { closed = true; stopHeartbeat(); }); } catch {}
-    }
-
-    let auth: any = await ensureAuth();
-    let up: any = null;
-    let upError = "";
-    try {
-      up = await openUpstream(auth, payload, sessionId);
-      if (up.status === 401) {
-        try { up.stream.resume(); } catch {}
-        auth = await ensureAuth({ forceRefresh: true });
-        up = await openUpstream(auth, payload, sessionId);
-      }
-    } catch (e) {
-      upError = errMsg(e);
-    }
-    try { ((req as any).__gpEntry || {}).upstream = up && up.status; } catch {}
-    if (upError || !up || up.status < 200 || up.status >= 300) {
-      let msg = upError || ("HTTP " + (up && up.status));
-      if (!upError && up) {
-        const detail = await readUpBody(up.stream);
-        msg = detail || msg;
-        try {
-          const j = JSON.parse(detail);
-          const d = j.detail;
-          msg = (d && typeof d === "object" ? d.message : d) || (j.error && j.error.message) || j.message || detail;
-        } catch {}
-      }
-      stopHeartbeat();
-      try { ((req as any).__gpEntry || {}).err = String(msg).slice(0, 300); } catch {}
-      if (stream) {
-        ensureHeaders();
-        try { res.write("data: " + JSON.stringify({ type: "error", message: String(msg).slice(0, 1000), error: { message: String(msg).slice(0, 1000), type: "upstream_error" } }) + "\n\n"); } catch {}
-        try { res.end(); } catch {}
-        return;
-      }
-      sendJson(res, (up && up.status) || 502, { error: { message: String(msg).slice(0, 1000), type: "upstream_error" } });
-      return;
-    }
-
-    if (stream) {
-      const upStream = up.stream;
-      try {
-        res.on("close", () => {
-          if (!res.writableEnded) { try { upStream.destroy(); } catch {} }
-        });
-      } catch {}
-      await new Promise<void>((resolve) => {
-        upStream.on("data", (chunk: any) => {
-          if (closed) return;
-          try { res.write(chunk); } catch { closed = true; }
-        });
-        const done = () => resolve();
-        upStream.on("end", done);
-        upStream.on("error", done);
-        upStream.on("close", done);
-      });
-      stopHeartbeat();
-      try { res.end(); } catch {}
-      return;
-    }
-
-    const text = await readUpBody(up.stream);
-    const events: any[] = [];
-    for (const line of text.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t.startsWith("data:")) continue;
-      const d = t.slice(5).trim();
-      if (!d || d === "[DONE]") continue;
-      try { events.push(JSON.parse(d)); } catch {}
-    }
-    let completed: any = null;
-    const items: any[] = [];
-    let deltaText = "";
-    let failure = "";
-    for (const evt of events) {
-      const type = String(evt.type || "");
-      if (type === "response.output_item.done" && evt.item) items.push(evt.item);
-      else if (type === "response.output_text.delta") deltaText += String(evt.delta || "");
-      else if (type === "response.completed" || type === "response.incomplete") completed = evt.response || completed;
-      else if (type === "response.failed") { const err: any = (evt.response && evt.response.error) || {}; failure = err.message || "response.failed"; }
-      else if (type === "error") failure = evt.message || (evt.error && evt.error.message) || "stream error";
-    }
-    if (failure) { sendJson(res, 502, { error: { message: failure, type: "upstream_error" } }); return; }
-    const final: any = completed && typeof completed === "object" ? { ...completed } : {
-      id: "resp_" + sessionId.replace(/-/g, ""),
-      object: "response",
-      created_at: Math.floor(Date.now() / 1000),
-      status: "completed",
-      output: items,
-      usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-    };
-    if (!Array.isArray(final.output) || !final.output.length) {
-      final.output = items.length ? items : [{
-        id: "msg_" + sessionId.replace(/-/g, ""),
-        type: "message",
-        role: "assistant",
-        status: "completed",
-        content: [{ type: "output_text", text: deltaText, annotations: [] }],
-      }];
-    }
-    final.model = model;
-    final.object = final.object || "response";
-    final.status = final.status || "completed";
-    sendJson(res, 200, final);
-  }
-
-  // ------- OpenAI Chat Completions 兼容层（MeowCode 宿主对 openai-* 协议会请求 {baseUrl}/chat/completions）
-
-  function chatContentText(c: any): string {
-    if (typeof c === "string") return c;
-    if (Array.isArray(c)) {
-      const parts: string[] = [];
-      for (const p of c) {
-        if (typeof p === "string") parts.push(p);
-        else if (p && typeof p.text === "string") parts.push(p.text);
-      }
-      return parts.join("\n");
-    }
-    if (c && typeof c.text === "string") return c.text;
     return "";
   }
 
-  function chatContentParts(c: any): any[] {
-    const out: any[] = [];
-    if (typeof c === "string") { if (c) out.push({ type: "input_text", text: c }); return out; }
-    if (Array.isArray(c)) {
-      for (const p of c) {
-        if (typeof p === "string") { if (p) out.push({ type: "input_text", text: p }); continue; }
-        if (!p || typeof p !== "object") continue;
-        const t = String(p.type || "text");
-        if (t === "text" || t === "input_text" || t === "output_text") out.push({ type: "input_text", text: String(p.text || "") });
-        else if (t === "image_url" || t === "input_image" || t === "image") {
-          const raw = p.image_url !== undefined ? p.image_url : (p.source && p.source.url) || p.url || "";
-          const u = typeof raw === "string" ? raw : (raw && raw.url) || "";
-          if (u) out.push({ type: "input_image", image_url: u });
-        }
-      }
-    } else if (c && typeof c === "object" && typeof (c as any).text === "string") {
-      out.push({ type: "input_text", text: (c as any).text });
-    }
-    return out;
-  }
-
-  function buildResponsesInput(body: any, settings: any) {
-    const sys: string[] = [];
-    const input: any[] = [];
-    const msgs = Array.isArray(body.messages) ? body.messages : [];
-    for (const m of msgs) {
-      if (!m || typeof m !== "object") continue;
-      const role = String(m.role || "user");
-      if (role === "system" || role === "developer") {
-        const t = chatContentText(m.content);
-        if (t) sys.push(t);
-      } else if (role === "user") {
-        const parts = chatContentParts(m.content);
-        if (parts.length) input.push({ type: "message", role: "user", content: parts });
-      } else if (role === "assistant") {
-        const t = chatContentText(m.content);
-        if (t) input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: t }] });
-        if (Array.isArray(m.tool_calls)) {
-          for (const tc of m.tool_calls) {
-            const fn = tc && tc.function ? tc.function : {};
-            const name = String(fn.name || (tc && tc.name) || "");
-            if (!name) continue;
-            input.push({
-              type: "function_call",
-              call_id: String((tc && (tc.id || tc.call_id)) || ("call_" + input.length)),
-              name,
-              arguments: String(fn.arguments !== undefined ? fn.arguments : (tc && tc.arguments) !== undefined ? tc.arguments : "{}"),
-            });
-          }
-        }
-      } else if (role === "tool" || role === "function") {
-        const cid = String(m.tool_call_id || m.call_id || "");
-        if (!cid) continue;
-        input.push({ type: "function_call_output", call_id: cid, output: chatContentText(m.content) });
-      }
-    }
-    const instructions = sys.join("\n\n").trim() || String(settings.system || "").trim() || "You are a helpful assistant.";
-    return { instructions, input };
-  }
-
-  async function proxyChatCompletions(req: any, res: any) {
-    const raw = await readRequestBody(req);
-    let body: any = {};
-    try { body = raw ? JSON.parse(raw) : {}; } catch { sendJson(res, 400, { error: { message: "invalid JSON body", type: "invalid_request_error" } }); return; }
-    try { Object.assign((req as any).__gpEntry || {}, summarizeReq("POST", "/chat/completions", body)); } catch {}
-    const settings = await getSettings();
-    const model = String(body.model || settings.model || DEFAULT_SETTINGS.model);
-    const rawEffort = String((body.reasoning_effort || body.reasoningEffort || (body.reasoning && body.reasoning.effort) || settings.effort || "")).toLowerCase();
-    const effort = resolveNativeEffort(rawEffort, model);
-    const built = buildResponsesInput(body, settings);
-    const sessionId = stableSessionId(body, model);
-    const tools = sanitizeNativeTools(body.tools);
-    // 请求体对齐参考实现（dsh-codex-gpt）：不发送 tool_choice / parallel_tool_calls，空 tools 不发
-    const payload: any = { model, instructions: built.instructions, input: built.input, store: false, stream: true, include: ["reasoning.encrypted_content"], prompt_cache_key: sessionId };
-    if (tools.length) payload.tools = tools;
-    if (effort) payload.reasoning = { effort, summary: "auto" };
-    const maxOut = Number(body.max_completion_tokens || body.max_tokens || 0);
-    if (Number.isFinite(maxOut) && maxOut > 0) payload.max_output_tokens = Math.trunc(maxOut);
-    try { ((req as any).__gpEntry || {}).sid = sessionId.slice(0, 8); } catch {}
-    const stream = body.stream === true;
-    const id = "chatcmpl-" + sessionId.replace(/-/g, "").slice(0, 24);
-    const created = Math.floor(Date.now() / 1000);
-    let text = "";
-    let reasoning = "";
-    const calls: any[] = [];
-    const callByItem: any = new Map();
-    const callByOutput: any = new Map();
-    let finishReason = "";
-    let usage: any = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
-    let failure = "";
-    let headersSent = false;
-    let heartbeat: any = null;
-    let closed = false;
-    const ensureHeaders = () => {
-      if (headersSent) return;
-      headersSent = true;
-      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", "connection": "close", "x-accel-buffering": "no" });
-    };
-    const writeChunk = (delta: any, finish: any, withUsage?: boolean) => {
-      ensureHeaders();
-      const chunk: any = { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish === undefined ? null : finish }] };
-      if (withUsage) chunk.usage = usage;
-      try { res.write("data: " + JSON.stringify(chunk) + "\n\n"); } catch {}
-    };
-    const stopHeartbeat = () => {
-      if (heartbeat) { try { clearInterval(heartbeat); } catch {} heartbeat = null; }
-    };
-
-    // 宿主对提供商响应有约 20 秒超时；长上下文（1MB+）上游要 20–60 秒才回头。
-    // 流式请求先立刻回响应头 + 角色块，再每 7 秒发一个空 delta 心跳，避免宿主判定「无响应」。
-    if (stream) {
-      writeChunk({ role: "assistant" }, null);
-      heartbeat = setInterval(() => {
-        if (closed) return;
-        writeChunk({}, null);
-      }, 7000);
-      try { if (typeof heartbeat.unref === "function") heartbeat.unref(); } catch {}
+  /** 探测本地代理：返回版本号（>0 表示有代理在监听；0 表示没有）。 */
+  async function probeProxyVersion(): Promise<number> {
+    const http: any = await loadNode("node:http");
+    return await new Promise((resolve) => {
+      let done = false;
+      const finish = (n: number) => { if (!done) { done = true; resolve(n); } };
       try {
-        res.on("close", () => {
-          closed = true;
-          stopHeartbeat();
+        const req = http.get({ host: "127.0.0.1", port: NATIVE_PORT, path: "/__gptplan/version", timeout: 1500 }, (res: any) => {
+          let body = "";
+          res.on("data", (c: any) => { body += String(c); });
+          res.on("end", () => {
+            try { finish(Number(JSON.parse(body).version) || 1); } catch { finish(1); }
+          });
         });
-      } catch {}
-    }
-
-    let auth: any = await ensureAuth();
-    let up: any = null;
-    let upError = "";
-    try {
-      up = await openUpstream(auth, payload, sessionId);
-      if (up.status === 401) {
-        try { up.stream.resume(); } catch {}
-        auth = await ensureAuth({ forceRefresh: true });
-        up = await openUpstream(auth, payload, sessionId);
-      }
-    } catch (e) {
-      upError = errMsg(e);
-    }
-    try { ((req as any).__gpEntry || {}).upstream = up && up.status; } catch {}
-    if (upError || !up || up.status < 200 || up.status >= 300) {
-      let msg = upError || ("HTTP " + (up && up.status));
-      if (!upError && up) {
-        const detail = await readUpBody(up.stream);
-        msg = detail || msg;
-        try {
-          const j = JSON.parse(detail);
-          const d = j.detail;
-          msg = (d && typeof d === "object" ? d.message : d) || (j.error && j.error.message) || j.message || detail;
-        } catch {}
-      }
-      stopHeartbeat();
-      try { ((req as any).__gpEntry || {}).err = String(msg).slice(0, 300); } catch {}
-      if (stream) {
-        ensureHeaders();
-        try {
-          res.write("data: " + JSON.stringify({ error: { message: String(msg).slice(0, 1000), type: "upstream_error" } }) + "\n\n");
-          res.write("data: [DONE]\n\n");
-        } catch {}
-        try { res.end(); } catch {}
-        return;
-      }
-      sendJson(res, (up && up.status) || 502, { error: { message: String(msg).slice(0, 1000), type: "upstream_error" } });
-      return;
-    }
-
-    const handleEvt = (evt: any) => {
-      const type = String(evt && evt.type || "");
-      if (type === "response.output_item.added") {
-        const it = evt.item || {};
-        if (it.type === "function_call") {
-          const idx = calls.length;
-          const call = { id: String(it.call_id || it.id || ("call_" + idx)), name: String(it.name || ""), arguments: "" };
-          calls.push(call);
-          if (it.id) callByItem.set(String(it.id), idx);
-          if (it.call_id) callByItem.set(String(it.call_id), idx);
-          if (typeof evt.output_index === "number") callByOutput.set(evt.output_index, idx);
-          if (stream) writeChunk({ tool_calls: [{ index: idx, id: call.id, type: "function", function: { name: call.name, arguments: "" } }] }, null);
-        }
-      } else if (type === "response.output_text.delta") {
-        const d = String(evt.delta || "");
-        text += d;
-        if (stream && d) writeChunk({ content: d }, null);
-      } else if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta" || type === "response.reasoning.delta") {
-        const d = String(evt.delta || "");
-        reasoning += d;
-        if (stream && d) writeChunk({ reasoning_content: d }, null);
-      } else if (type === "response.function_call_arguments.delta") {
-        let idx: any = callByItem.get(String(evt.item_id || ""));
-        if (idx === undefined && typeof evt.output_index === "number") idx = callByOutput.get(evt.output_index);
-        const d = String(evt.delta || "");
-        if (idx !== undefined && idx !== null) {
-          calls[idx].arguments += d;
-          if (stream && d) writeChunk({ tool_calls: [{ index: idx, function: { arguments: d } }] }, null);
-        }
-      } else if (type === "response.output_item.done") {
-        const it = evt.item || {};
-        if (it.type === "function_call") {
-          let idx: any = callByItem.get(String(it.id || ""));
-          if (idx === undefined) idx = callByItem.get(String(it.call_id || ""));
-          if (idx === undefined && typeof evt.output_index === "number") idx = callByOutput.get(evt.output_index);
-          if (idx === undefined) {
-            idx = calls.length;
-            calls.push({ id: String(it.call_id || it.id || ("call_" + idx)), name: String(it.name || ""), arguments: "" });
-            if (it.id) callByItem.set(String(it.id), idx);
-            if (it.call_id) callByItem.set(String(it.call_id), idx);
-          }
-          const c = calls[idx];
-          const full = String(it.arguments || "");
-          if (full.length > c.arguments.length && full.indexOf(c.arguments) === 0) {
-            const suffix = full.slice(c.arguments.length);
-            c.arguments = full;
-            if (stream) writeChunk({ tool_calls: [{ index: idx, function: { arguments: suffix } }] }, null);
-          } else if (!c.arguments && full) {
-            c.arguments = full;
-            if (stream) writeChunk({ tool_calls: [{ index: idx, function: { arguments: full } }] }, null);
-          }
-        } else if (it.type === "message" && !text) {
-          const piece = extractOutput({ output: [it] });
-          if (piece) { text = piece; if (stream) writeChunk({ content: piece }, null); }
-        }
-      } else if (type === "response.completed" || type === "response.incomplete") {
-        const r = evt.response || {};
-        if (r.usage) {
-          const inTok = Number(r.usage.input_tokens || 0);
-          const outTok = Number(r.usage.output_tokens || 0);
-          const details = r.usage.input_tokens_details || r.usage.prompt_tokens_details || {};
-          const cachedTok = Number(details.cached_tokens !== undefined ? details.cached_tokens : r.usage.cached_tokens);
-          usage = {
-            prompt_tokens: inTok,
-            completion_tokens: outTok,
-            total_tokens: Number(r.usage.total_tokens || (inTok + outTok)),
-          };
-          if (isFinite(cachedTok) && cachedTok > 0) {
-            usage.prompt_tokens_details = { cached_tokens: cachedTok };
-          }
-        }
-        if (!text && !calls.length) {
-          const full = extractOutput(r);
-          if (full) { text = full; if (stream) writeChunk({ content: full }, null); }
-        }
-        finishReason = calls.length ? "tool_calls" : (type === "response.incomplete" ? "length" : "stop");
-      } else if (type === "response.failed") {
-        const err: any = (evt.response && evt.response.error) || {};
-        failure = String(err.message || err.code || "response.failed");
-      } else if (type === "error") {
-        failure = String(evt.message || (evt.error && evt.error.message) || "stream error");
-      }
-    };
-
-    const upStream = up.stream;
-    const decoder = new TextDecoder();
-    let buf = "";
-    try {
-      res.on("close", () => { if (!res.writableEnded) { closed = true; try { upStream.destroy(); } catch {} } });
-    } catch {}
-    try {
-      await new Promise<void>((resolve) => {
-        upStream.on("data", (chunk: any) => {
-          if (closed) return;
-          try {
-            buf += decoder.decode(chunk, { stream: true });
-            let nl = buf.indexOf("\n");
-            while (nl >= 0) {
-              const line = buf.slice(0, nl).trim();
-              buf = buf.slice(nl + 1);
-              nl = buf.indexOf("\n");
-              if (!line.startsWith("data:")) continue;
-              const d = line.slice(5).trim();
-              if (!d || d === "[DONE]") continue;
-              try { handleEvt(JSON.parse(d)); } catch {}
-            }
-          } catch (e) {
-            if (!failure) failure = errMsg(e);
-          }
-        });
-        const done = () => resolve();
-        upStream.on("end", done);
-        upStream.on("error", (e: any) => { if (!failure) failure = describeNetErr(e) || "upstream stream error"; resolve(); });
-        upStream.on("close", done);
-      });
-    } catch (e) {
-      if (!failure) failure = errMsg(e);
-    }
-    stopHeartbeat();
-
-    if (stream) {
-      if (failure) {
-        ensureHeaders();
-        try { res.write("data: " + JSON.stringify({ error: { message: failure, type: "upstream_error" } }) + "\n\n"); } catch {}
-      } else {
-        ensureHeaders();
-        try {
-          res.write("data: " + JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: finishReason || (calls.length ? "tool_calls" : "stop") }], usage }) + "\n\n");
-          res.write("data: [DONE]\n\n");
-        } catch {}
-      }
-      try { res.end(); } catch {}
-      return;
-    }
-
-    if (failure) { sendJson(res, 502, { error: { message: failure, type: "upstream_error" } }); return; }
-    const message: any = { role: "assistant", content: text ? text : null };
-    if (reasoning) message.reasoning_content = reasoning;
-    if (calls.length) {
-      message.tool_calls = calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments || "{}" } }));
-    }
-    sendJson(res, 200, {
-      id,
-      object: "chat.completion",
-      created,
-      model,
-      choices: [{ index: 0, message, finish_reason: finishReason || (calls.length ? "tool_calls" : "stop") }],
-      usage,
+        req.on("error", () => finish(0));
+        req.on("timeout", () => { try { req.destroy(); } catch {} finish(0); });
+      } catch { finish(0); }
     });
   }
 
-  // ------- diagnostics: keep a small ring buffer of recent proxy requests in plugin storage
-
-  const netLog: any[] = [];
-  let netLogTimer: any = null;
-  function recordNet(entry: any) {
-    try {
-      netLog.push(entry);
-      while (netLog.length > 25) netLog.shift();
-      if (netLogTimer) return;
-      netLogTimer = setTimeout(() => {
-        netLogTimer = null;
-        try { void api.storage.set("requests", netLog.slice()); } catch {}
-      }, 250);
-    } catch {}
-  }
-  function summarizeReq(method: string, urlPath: string, body: any) {
-    const out: any = { t: new Date().toISOString(), method, path: urlPath };
-    if (body && typeof body === "object") {
-      out.model = body.model;
-      out.stream = body.stream === true;
-      out.keys = Object.keys(body).slice(0, 20);
-      if (Array.isArray(body.input)) {
-        out.inputCount = body.input.length;
-        out.inputTypes = Array.from(new Set(body.input.map((x: any) => (x && x.type) || typeof x))).slice(0, 12);
-      }
-      if (Array.isArray(body.messages)) {
-        out.msgCount = body.messages.length;
-        out.roles = Array.from(new Set(body.messages.map((x: any) => x && x.role))).slice(0, 8);
-      }
-      if (Array.isArray(body.tools)) out.toolTypes = Array.from(new Set(body.tools.map((x: any) => x && (x.type || "function")).slice(0, 20)));
-      if (body.reasoning && typeof body.reasoning === "object") out.reasoning = body.reasoning.effort;
-      if (body.reasoning_effort) out.reasoning_effort = body.reasoning_effort;
-      out.bodyBytes = JSON.stringify(body).length;
-    }
-    return out;
-  }
-
-  async function handleNativeRequest(req: any, res: any) {
-    const urlPath = String(req.url || "/").split("?")[0];
-    const startedAt = Date.now();
-    const entry: any = { t: new Date().toISOString(), method: String(req.method || ""), path: urlPath, rawUrl: String(req.url || "") };
-    let status = 0;
-    try {
-      const origWriteHead = res.writeHead.bind(res);
-      res.writeHead = function (code: any, ...rest: any[]) {
-        status = Number(code) || 0;
-        return origWriteHead(code, ...rest);
-      };
-      res.on("close", () => {
-        entry.status = status;
-        entry.ms = Date.now() - startedAt;
-        recordNet(Object.assign({}, entry));
-      });
-    } catch {}
-    // stash entry so proxy handlers can add upstream details
-    (req as any).__gpEntry = entry;
-    try {
-      if (req.method === "GET" && urlPath === "/__gptplan/version") {
-        sendJson(res, 200, { version: NATIVE_VERSION, log: netLog.slice(-5) });
-        return;
-      }
-      if (req.method === "GET" && (urlPath === "/v1/models" || urlPath === "/models")) {
-        const ms: any[] = await getModelsCached();
-        sendJson(res, 200, { object: "list", data: ms.map((m: any) => ({ id: m.id, object: "model", owned_by: "openai", created: 0 })) });
-        return;
-      }
-      // 按后缀路由，兼容宿主可能拼出的 /v1/...、/v1/v1/...、带子路径等写法
-      const lower = urlPath.toLowerCase().replace(/\/+$/, "");
-      if (req.method === "POST" && lower.endsWith("/chat/completions")) {
-        await proxyChatCompletions(req, res);
-        return;
-      }
-      if (req.method === "POST" && lower.endsWith("/responses")) {
-        await proxyResponses(req, res);
-        return;
-      }
-      sendJson(res, 404, { error: { message: "not found: " + req.method + " " + urlPath, type: "invalid_request_error" } });
-    } catch (e: any) {
-      try { ((req as any).__gpEntry || {}).err = ("exception: " + errMsg(e)).slice(0, 300); } catch {}
-      if (!res.headersSent) sendJson(res, 502, { error: { message: errMsg(e), type: "proxy_error" } });
-      else { try { res.end(); } catch {} }
-    }
-  }
-
-  async function ensureNativeProxy() {
-    const g: any = typeof globalThis !== "undefined" ? globalThis : {};
-    const http: any = await loadNode("node:http");
-    const old = g[NATIVE_GLOBAL_KEY];
-    // 热重载后代码版本变化：关掉旧监听并重建，保证新逻辑生效
-    if (old && old.version === NATIVE_VERSION && old.server && old.server.listening) return old.server;
-    if (old && old.server && typeof old.server.close === "function") {
-      try { old.server.close(); } catch {}
-      try { if (typeof old.server.closeAllConnections === "function") old.server.closeAllConnections(); } catch {}
-    }
-    const server = http.createServer((req: any, res: any) => { void handleNativeRequest(req, res); });
-    let lastErr: any = null;
-    for (let i = 0; i < 15; i++) {
-      try {
-        await new Promise((resolve, reject) => {
-          const onErr = (e: any) => reject(e);
-          server.once("error", onErr);
-          server.listen(NATIVE_PORT, "127.0.0.1", () => { server.removeListener("error", onErr); resolve(null); });
-        });
-        lastErr = null;
-        break;
-      } catch (e: any) {
-        lastErr = e;
-        await new Promise((r) => setTimeout(r, 150));
-      }
-    }
-    if (lastErr) throw new Error("无法启动本地 GPT 转发服务（127.0.0.1:" + NATIVE_PORT + "）：" + errMsg(lastErr));
-    try { if (typeof server.unref === "function") server.unref(); } catch {}
-    g[NATIVE_GLOBAL_KEY] = { server, version: NATIVE_VERSION };
-    return server;
-  }
-
-  function isNativeProxyRunning() {
+  /** 关闭旧版本（JS 版）在宿主进程内注册的本地转发服务。 */
+  function closeLegacyJsProxy() {
     try {
       const g: any = typeof globalThis !== "undefined" ? globalThis : {};
       const s = g[NATIVE_GLOBAL_KEY];
-      return !!(s && s.server && s.server.listening);
-    } catch { return false; }
+      if (s) {
+        const srv = s.server || s;
+        if (srv && typeof srv.close === "function") { try { srv.close(); } catch {} }
+        if (srv && typeof srv.closeAllConnections === "function") { try { srv.closeAllConnections(); } catch {} }
+      }
+      g[NATIVE_GLOBAL_KEY] = null;
+    } catch {}
+  }
+
+  function killRustProxy() {
+    try {
+      const g: any = typeof globalThis !== "undefined" ? globalThis : {};
+      const child = g[NATIVE_RUST_PID_KEY];
+      if (child && typeof child.kill === "function") { try { child.kill(); } catch {} }
+      g[NATIVE_RUST_PID_KEY] = null;
+    } catch {}
+  }
+
+  /** 确保 Rust 代理正在监听 127.0.0.1:NATIVE_PORT。 */
+  async function ensureNativeProxy(): Promise<{ version: number; exe: string }> {
+    const g: any = typeof globalThis !== "undefined" ? globalThis : {};
+    let v = await probeProxyVersion();
+    if (v >= NATIVE_PROXY_VERSION) return { version: v, exe: "" };
+    // 端口被旧 JS 代理（同一宿主进程）或旧版本 Rust 代理占用：先释放
+    closeLegacyJsProxy();
+    if (v > 0 && g[NATIVE_RUST_PID_KEY]) killRustProxy();
+    if (v > 0) {
+      for (let i = 0; i < 12; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        v = await probeProxyVersion();
+        if (v === 0) break;
+      }
+      if (v > 0 && !g[NATIVE_RUST_PID_KEY]) {
+        throw new Error("端口 127.0.0.1:" + NATIVE_PORT + " 被旧版代理占用，请重启 MeowCode 后再试");
+      }
+      if (v > 0) {
+        for (let i = 0; i < 12; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          v = await probeProxyVersion();
+          if (v === 0) break;
+        }
+      }
+    }
+    const exe = await findProxyExe();
+    if (!exe) throw new Error("未找到 Rust 代理程序（proxy-rust/gpt-plan-proxy.exe），请确认插件目录完整");
+    const cp: any = await loadNode("node:child_process");
+    const env: any = typeof process !== "undefined" ? process.env : {};
+    const child = cp.spawn(exe, [], {
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+      env: { ...env, GPT_PLAN_PORT: String(NATIVE_PORT), GPT_PLAN_TIED_TO_PARENT: "1" },
+    });
+    try { child.on("error", () => {}); } catch {}
+    g[NATIVE_RUST_PID_KEY] = child;
+    let started = 0;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      started = await probeProxyVersion();
+      if (started >= NATIVE_PROXY_VERSION) break;
+      if (child.exitCode !== null && child.exitCode !== undefined) break;
+    }
+    if (started < NATIVE_PROXY_VERSION) {
+      throw new Error("Rust 代理启动失败（127.0.0.1:" + NATIVE_PORT + " 未响应）");
+    }
+    return { version: started, exe };
+  }
+
+  /** 从 Rust 代理读取模型目录（带 label / efforts / hidden）。 */
+  async function fetchProxyModels(): Promise<any[]> {
+    const http: any = await loadNode("node:http");
+    return await new Promise((resolve) => {
+      let done = false;
+      const finish = (list: any[]) => { if (!done) { done = true; resolve(list); } };
+      try {
+        const req = http.get({ host: "127.0.0.1", port: NATIVE_PORT, path: "/v1/models", timeout: 20000 }, (res: any) => {
+          let body = "";
+          res.on("data", (c: any) => { body += String(c); });
+          res.on("end", () => {
+            try {
+              const j = JSON.parse(body);
+              const arr = Array.isArray(j.data) ? j.data : [];
+              finish(arr.map((m: any) => ({ id: String(m.id || ""), label: String(m.label || m.id || ""), efforts: Array.isArray(m.efforts) ? m.efforts : EFFORTS, hidden: m.hidden === true })).filter((m: any) => m.id));
+            } catch { finish([]); }
+          });
+        });
+        req.on("error", () => finish([]));
+        req.on("timeout", () => { try { req.destroy(); } catch {} finish([]); });
+      } catch { finish([]); }
+    });
   }
 
   async function nativeStatusInfo() {
@@ -2007,7 +1366,7 @@ export default (api: any) => {
     return {
       ok: true,
       enabled: !!nat.enabled,
-      running: isNativeProxyRunning(),
+      running: (await probeProxyVersion()) >= NATIVE_PROXY_VERSION,
       port: NATIVE_PORT,
       baseUrl: NATIVE_BASE,
       file,
@@ -2030,9 +1389,10 @@ export default (api: any) => {
   api.registerRpc("native_apply", async () => {
     try {
       await ensureAuth();
-      const models: any[] = await getModelsCached(true);
+      const proxy = await ensureNativeProxy();
+      let models: any[] = await fetchProxyModels();
+      if (!models.length) models = await getModelsCached(true);
       if (!models.length) return { ok: false, error: "没有可用的 GPT 模型" };
-      await ensureNativeProxy();
       const fs: any = await loadNode("node:fs");
       const path: any = await loadNode("node:path");
       const file = await magpieFilePath();
@@ -2053,7 +1413,7 @@ export default (api: any) => {
       try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch {}
       fs.writeFileSync(file, JSON.stringify(next, null, 2), "utf8");
       await storageSet("native", { enabled: true, createdFile: existedBefore ? !!prevNat.createdFile : true, updatedAt: Date.now() });
-      return { ok: true, modelCount: models.length, status: await nativeStatusInfo() };
+      return { ok: true, modelCount: models.length, proxyVersion: proxy.version, status: await nativeStatusInfo() };
     } catch (e) {
       return { ok: false, error: errMsg(e) };
     }
@@ -2082,13 +1442,7 @@ export default (api: any) => {
         }
       }
       try { await api.storage.delete("native"); } catch {}
-      const g: any = typeof globalThis !== "undefined" ? globalThis : {};
-      const s = g[NATIVE_GLOBAL_KEY];
-      if (s && s.server && typeof s.server.close === "function") {
-        try { s.server.close(); } catch {}
-        try { if (typeof s.server.closeAllConnections === "function") s.server.closeAllConnections(); } catch {}
-      }
-      g[NATIVE_GLOBAL_KEY] = null;
+      killRustProxy();
       return { ok: true, status: await nativeStatusInfo() };
     } catch (e) {
       return { ok: false, error: errMsg(e) };
